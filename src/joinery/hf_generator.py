@@ -12,7 +12,7 @@ import transformers
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 from joinery.config import GenerationConfig, ModelConfig
-from joinery.generation import Generation
+from joinery.generation import Generation, placement_devices, resolve_device_map
 from joinery.prompts import Message
 
 _DTYPES = {"float16": torch.float16, "float32": torch.float32, "bfloat16": torch.bfloat16}
@@ -69,12 +69,14 @@ class HFGenerator:
             if model_config.load_in_4bit
             else None
         )
+        if model_config.device_map == "single_gpu" and not torch.cuda.is_available():
+            raise RuntimeError("model.device_map=single_gpu needs a GPU, but CUDA is not available")
         self.model = AutoModelForCausalLM.from_pretrained(
             model_config.name_or_path,
             revision=model_config.revision,
             torch_dtype=dtype,
             quantization_config=quantization,
-            device_map="auto",
+            device_map=resolve_device_map(model_config),
         )
         self.model.eval()
         self._decoding = decoding_config(
@@ -104,11 +106,14 @@ class HFGenerator:
             results.append(Generation(text=text, num_tokens=len(kept), truncated=stop is None))
         return results
 
-    def peak_memory_bytes(self) -> int | None:
-        """``torch.cuda.max_memory_allocated`` summed over GPUs (device_map may use both T4s)."""
+    def model_devices(self) -> list[str]:
+        device_map = getattr(self.model, "hf_device_map", None)
+        return placement_devices(device_map) if device_map else [str(self.model.device)]
+
+    def peak_memory_per_gpu(self) -> dict[str, int]:
         if not torch.cuda.is_available():
-            return None
-        return sum(torch.cuda.max_memory_allocated(i) for i in range(torch.cuda.device_count()))
+            return {}
+        return {f"cuda:{i}": torch.cuda.max_memory_allocated(i) for i in range(torch.cuda.device_count())}
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -117,6 +122,8 @@ class HFGenerator:
             "commit_hash": getattr(self.model.config, "_commit_hash", None),
             "dtype": self._model_config.dtype,
             "load_in_4bit": self._model_config.load_in_4bit,
+            "device_map": self._model_config.device_map,
+            "model_devices": self.model_devices(),
             "batch_size": self._generation_config.batch_size,
             "do_sample": self._decoding.do_sample,
             "repetition_penalty": self._decoding.repetition_penalty,

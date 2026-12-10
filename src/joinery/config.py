@@ -47,16 +47,25 @@ class DataConfig:
 
 @dataclass(frozen=True)
 class ModelConfig:
-    """Which model to load and how."""
+    """Which model to load and how.
+
+    ``device_map`` is ``single_gpu`` (the whole model on GPU 0, the default) or ``auto`` (let
+    accelerate spread the layers over every visible GPU). Use ``auto`` only for models that do not
+    fit on one GPU: on Kaggle's T4 x2, splitting a model that fits on one card runs its layers on
+    the two cards in turn and is slower.
+    """
 
     name_or_path: str
     revision: str | None = None
     dtype: str = "float16"
     load_in_4bit: bool = False
+    device_map: str = "single_gpu"
 
     def __post_init__(self) -> None:
         if self.dtype not in ("float16", "float32", "bfloat16"):
             raise ValueError(f"model.dtype must be float16, float32 or bfloat16, got {self.dtype!r}")
+        if self.device_map not in ("single_gpu", "auto"):
+            raise ValueError(f"model.device_map must be single_gpu or auto, got {self.device_map!r}")
 
 
 @dataclass(frozen=True)

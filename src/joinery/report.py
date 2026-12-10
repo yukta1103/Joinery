@@ -55,8 +55,11 @@ def format_sample(record: Record) -> str:
     )
 
 
-def _gb(n_bytes: int | None) -> str:
-    return "n/a" if n_bytes is None else f"{n_bytes / 2**30:.2f} GB"
+def format_gpu_memory(peaks: Mapping[str, int]) -> str:
+    """Peak memory per GPU, e.g. ``cuda:0 3.10 GB, cuda:1 0.00 GB``, or ``n/a`` without a GPU."""
+    if not peaks:
+        return "n/a"
+    return ", ".join(f"{gpu} {value / 2**30:.2f} GB" for gpu, value in peaks.items())
 
 
 def format_timing(run_stats: Mapping[str, Any]) -> str:
@@ -70,7 +73,9 @@ def format_timing(run_stats: Mapping[str, Any]) -> str:
         f"{_rate(totals['output_tokens'], totals['generation_s'])} tokens/s)",
         f"wall time: {totals['wall_s']:.1f}s "
         f"({_per(totals['wall_s'], totals['n_generated'])} s/example incl. loading and scoring)",
-        f"peak GPU memory: {_gb(totals['peak_gpu_memory_bytes'])}",
+        f"model placed on: {', '.join(totals['model_devices']) or 'n/a'} "
+        f"({totals['n_model_gpus']} GPU{'s' if totals['n_model_gpus'] != 1 else ''})",
+        f"peak GPU memory: {format_gpu_memory(totals['peak_gpu_memory_bytes'])}",
     ]
     return "\n".join(lines)
 

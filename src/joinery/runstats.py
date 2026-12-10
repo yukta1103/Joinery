@@ -21,7 +21,9 @@ class SessionStats:
 
     ``generation_s`` covers only ``generator.generate`` calls (prefill plus decoding), so
     ``tokens_per_s`` is generated tokens over that time. ``wall_s`` runs from session start to the
-    last save, including model loading, prompt building and scoring.
+    last save, including model loading, prompt building and scoring. ``model_devices`` lists where
+    the weights were actually placed (``n_model_gpus`` counts the GPUs among them), and
+    ``peak_gpu_memory_bytes`` holds ``torch.cuda.max_memory_allocated`` for every visible GPU.
     """
 
     started_at: str
@@ -35,7 +37,9 @@ class SessionStats:
     n_batches: int = 0
     n_generated: int = 0
     output_tokens: int = 0
-    peak_gpu_memory_bytes: int | None = None
+    model_devices: list[str] = field(default_factory=list)
+    n_model_gpus: int = 0
+    peak_gpu_memory_bytes: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -59,14 +63,19 @@ def load_sessions(path: Path) -> list[dict[str, Any]]:
 
 
 def totals(sessions: list[dict[str, Any]]) -> dict[str, Any]:
-    """Sums over sessions, the highest peak memory, and the derived rates."""
+    """Sums over sessions, the highest peak memory per GPU, and the derived rates."""
     summed = {
         key: sum(s[key] for s in sessions)
         for key in ("model_load_s", "prompt_build_s", "generation_s", "scoring_s", "wall_s", "n_generated", "output_tokens")
     }
-    peaks = [s["peak_gpu_memory_bytes"] for s in sessions if s["peak_gpu_memory_bytes"] is not None]
+    peaks: dict[str, int] = {}
+    for session in sessions:
+        for gpu, value in session["peak_gpu_memory_bytes"].items():
+            peaks[gpu] = max(peaks.get(gpu, 0), value)
     result: dict[str, Any] = {"n_sessions": len(sessions), **summed}
-    result["peak_gpu_memory_bytes"] = max(peaks) if peaks else None
+    result["model_devices"] = sorted({d for s in sessions for d in s["model_devices"]})
+    result["n_model_gpus"] = max((s["n_model_gpus"] for s in sessions), default=0)
+    result["peak_gpu_memory_bytes"] = dict(sorted(peaks.items()))
     result.update(_derived(summed["n_generated"], summed["output_tokens"], summed["generation_s"], summed["wall_s"]))
     return result
 

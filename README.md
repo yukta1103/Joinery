@@ -147,7 +147,11 @@ check and three sample predictions (raw output, extracted SQL, outcome).
 2. **Create the notebook.** Import `notebooks/eval_baseline.ipynb` from this repo (*File →
    Import Notebook*, or upload it).
 3. **Settings** (right-hand panel): *Accelerator* = **GPU T4 x2**, *Internet* = **on**. Kaggle may
-   ask for phone verification before it allows internet.
+   ask for phone verification before it allows internet. Every shipped config sets
+   `model.device_map: single_gpu`, so the whole model goes on GPU 0. Splitting a model that fits
+   on one T4 across both runs its layers on the two cards in turn, which is slower. Set
+   `model.device_map=auto` only for a model that does not fit on one GPU. `run_stats.json`
+   records where the weights went and the peak memory of each GPU.
 4. **Add the data.** *Add Input* → *Your Datasets* → the Spider dataset. You don't need a path:
    the notebook searches `/kaggle/input` for the folder holding `tables.json` and `database/`. It
    stops with a clear error if it finds none or more than one.
@@ -193,7 +197,7 @@ execution accuracy, overall and per difficulty.
 | `generation_settings.json` | Model, commit hash, model-default and effective decoding config, library versions, GPU |
 | `predictions.jsonl` | One record per example (fields below) |
 | `metrics.json` | Overall and per-difficulty accuracy (default and strict), error-type counts, output `sanity` report, `complete` flag |
-| `run_stats.json` | Per-session and total timing (model load, generation, scoring, wall), generated tokens/s, s/example, peak GPU memory, environment, code commit |
+| `run_stats.json` | Per-session and total timing (model load, generation, scoring, wall), generated tokens/s, s/example, devices the model was placed on (`model_devices`, `n_model_gpus`), peak memory per GPU (`peak_gpu_memory_bytes`, keyed `cuda:<i>`), environment, code commit |
 
 **What gets committed.** `.gitignore` ignores everything under `results/` except `config.yaml`,
 `metrics.json`, `generation_settings.json`, `run_stats.json` and `results/data_check_*.json`. Large

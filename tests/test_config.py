@@ -18,6 +18,7 @@ def test_shipped_configs_load(path: Path) -> None:
     assert cfg.generation.repetition_penalty == 1.0, "must override the model's default penalty"
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert "sanity" in raw, "configs state the sanity thresholds explicitly"
+    assert raw["model"]["device_map"] == "single_gpu", "shipped configs pin the model to one GPU"
 
 
 def test_overrides_are_typed(tmp_path: Path) -> None:

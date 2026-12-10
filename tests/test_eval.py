@@ -17,7 +17,7 @@ from joinery.eval import CONFIG_FILE, METRICS_FILE, PREDICTIONS_FILE, read_recor
 from joinery.generation import Generation
 from joinery.metrics import format_headline
 from joinery.report import format_run_summary, pick_samples
-from joinery.runstats import RUN_STATS_FILE, load_run_stats
+from joinery.runstats import RUN_STATS_FILE, load_run_stats, totals
 from joinery.prompts import Message
 
 # Canned outputs keyed by question: correct, wrong result, schema error, no block, truncated,
@@ -33,16 +33,19 @@ OUTPUTS = {
 TRUNCATED = {MINI_DEV[4][0]}
 
 
-FAKE_PEAK_BYTES = 3 * 2**30
+FAKE_PEAK = {"cuda:0": 3 * 2**30, "cuda:1": 0}
 
 
 class FakeGenerator:
     """Answers from ``OUTPUTS``. Can be told to crash after a number of generate calls, or to
     answer everything with ``garbage`` (imitating fp16 overflow output)."""
 
-    def __init__(self, crash_after: int | None = None, garbage: str | None = None) -> None:
+    def __init__(
+        self, crash_after: int | None = None, garbage: str | None = None, devices: list[str] | None = None
+    ) -> None:
         self.crash_after = crash_after
         self.garbage = garbage
+        self.devices = devices or ["cuda:0"]
         self.generated: list[str] = []
         self.calls = 0
 
@@ -67,8 +70,11 @@ class FakeGenerator:
     def describe(self) -> dict[str, Any]:
         return {"model": "fake"}
 
-    def peak_memory_bytes(self) -> int | None:
-        return FAKE_PEAK_BYTES
+    def model_devices(self) -> list[str]:
+        return list(self.devices)
+
+    def peak_memory_per_gpu(self) -> dict[str, int]:
+        return dict(FAKE_PEAK)
 
 
 def make_config(spider_dir: Path, output_dir: Path, **overrides: Any) -> EvalConfig:
@@ -287,7 +293,8 @@ def test_run_stats_recorded(spider_dir: Path, tmp_path: Path) -> None:
     assert session["n_generated"] == len(OUTPUTS)
     assert session["n_batches"] == 3  # 6 generated examples, batch size 2
     assert session["output_tokens"] == expected_tokens
-    assert session["peak_gpu_memory_bytes"] == FAKE_PEAK_BYTES
+    assert session["peak_gpu_memory_bytes"] == FAKE_PEAK, "reported per GPU, not summed"
+    assert session["model_devices"] == ["cuda:0"] and session["n_model_gpus"] == 1
     assert session["generation_s"] >= 0 and session["wall_s"] >= session["generation_s"]
     assert session["wall_s"] >= session["model_load_s"] + session["scoring_s"]
     if session["generation_s"] > 0:
@@ -359,7 +366,8 @@ def test_run_summary_has_all_sections(spider_dir: Path, tmp_path: Path) -> None:
     for heading in ("=== accuracy ===", "=== error types ===", "=== timing and memory ===",
                     "=== output sanity ===", "=== 3 sample predictions ==="):
         assert heading in summary
-    assert "peak GPU memory: 3.00 GB" in summary
+    assert "peak GPU memory: cuda:0 3.00 GB, cuda:1 0.00 GB" in summary
+    assert "model placed on: cuda:0 (1 GPU)" in summary
     assert "tokens/s" in summary and "s/example" in summary
     assert summary.count("--- dev_") == 3
     assert " CORRECT" in summary and "WRONG (" in summary
@@ -387,3 +395,26 @@ def test_pick_samples_prefers_correct_and_incorrect() -> None:
     picked = pick_samples(mixed)
     assert [r["correct"] for r in picked] == [True, False, False]
     assert pick_samples([]) == []
+
+
+def test_run_stats_record_multi_gpu_placement(spider_dir: Path, tmp_path: Path) -> None:
+    cfg = make_config(spider_dir, tmp_path / "results")
+    run_eval(cfg, lambda: FakeGenerator(devices=["cuda:0", "cuda:1"]))
+    stats = load_run_stats(cfg.run_dir() / RUN_STATS_FILE)
+    assert stats is not None
+    assert stats["sessions"][0]["n_model_gpus"] == 2
+    assert stats["totals"]["model_devices"] == ["cuda:0", "cuda:1"]
+    assert stats["totals"]["n_model_gpus"] == 2
+
+
+def test_run_stats_totals_take_per_gpu_maximum() -> None:
+    def session(peaks: dict[str, int], devices: list[str]) -> dict[str, Any]:
+        base = {k: 0 for k in ("model_load_s", "prompt_build_s", "generation_s", "scoring_s", "wall_s",
+                                "n_generated", "output_tokens")}
+        n_gpus = sum(d.startswith("cuda") for d in devices)
+        return {**base, "peak_gpu_memory_bytes": peaks, "model_devices": devices, "n_model_gpus": n_gpus}
+
+    result = totals([session({"cuda:0": 5, "cuda:1": 1}, ["cuda:0"]), session({"cuda:0": 3, "cuda:1": 7}, ["cuda:0"])])
+    assert result["peak_gpu_memory_bytes"] == {"cuda:0": 5, "cuda:1": 7}
+    assert result["model_devices"] == ["cuda:0"] and result["n_model_gpus"] == 1
+    assert totals([])["peak_gpu_memory_bytes"] == {} and totals([])["n_model_gpus"] == 0

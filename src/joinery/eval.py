@@ -8,7 +8,8 @@ Outputs in ``<output_dir>/<run_name>/``:
 * ``generation_settings.json``: model, versions and decoding settings, as reported by the generator.
 * ``metrics.json``: the summary, with ``complete: false`` until every example has a record. It
   includes an output ``sanity`` report that flags degenerate (empty or looping) generations.
-* ``run_stats.json``: per-session timing, tokens/s, peak GPU memory, environment and code commit
+* ``run_stats.json``: per-session timing, tokens/s, model placement, peak memory per GPU,
+  environment and code commit
   (see :mod:`joinery.runstats`). It is kept apart because it is not reproducible.
 
 Resuming: rerun the same command. Records already in ``predictions.jsonl`` are kept and skipped. A
@@ -35,6 +36,7 @@ from joinery.data import SpiderExample, database_path, load_examples, require_da
 from joinery.generation import Generation, Generator
 from joinery.metrics import summarize
 from joinery.prompts import build_messages
+from joinery.report import format_gpu_memory
 from joinery.rewards import tiered_reward
 from joinery.runinfo import environment_report, git_commit
 from joinery.runstats import RUN_STATS_FILE, SessionStats, load_sessions, write_run_stats
@@ -282,7 +284,7 @@ def run_eval(config: EvalConfig, make_generator: Callable[[], Generator]) -> dic
 
     def save_stats() -> None:
         stats.wall_s = time.perf_counter() - session_start
-        stats.peak_gpu_memory_bytes = generator.peak_memory_bytes() if generator else None
+        stats.peak_gpu_memory_bytes = generator.peak_memory_per_gpu() if generator else {}
         write_run_stats(stats_path, [*previous_sessions, stats.to_dict()])
 
     jobs: list[_Job] = []
@@ -298,6 +300,9 @@ def run_eval(config: EvalConfig, make_generator: Callable[[], Generator]) -> dic
                 generator = make_generator()
                 stats.model_load_s = time.perf_counter() - tick
                 stats.environment = environment_report()
+                stats.model_devices = generator.model_devices()
+                stats.n_model_gpus = sum(d.startswith("cuda") for d in stats.model_devices)
+                logger.info("model placed on %s", ", ".join(stats.model_devices))
                 with open(run_dir / GENERATION_SETTINGS_FILE, "w", encoding="utf-8") as f:
                     json.dump(generator.describe(), f, indent=2, default=str)
             tick = time.perf_counter()
@@ -332,12 +337,12 @@ def run_eval(config: EvalConfig, make_generator: Callable[[], Generator]) -> dic
             stats.output_tokens += sum(g.num_tokens for g in generations)
             save_stats()
             logger.info(
-                "generated %d/%d (%.1fs generating, %.1f tokens/s, peak GPU %s)",
+                "generated %d/%d (%.1fs generating, %.1f tokens/s, peak GPU memory %s)",
                 stats.n_generated,
                 len(jobs),
                 stats.generation_s,
                 stats.output_tokens / stats.generation_s if stats.generation_s > 0 else float("nan"),
-                "n/a" if stats.peak_gpu_memory_bytes is None else f"{stats.peak_gpu_memory_bytes / 2**30:.2f} GB",
+                format_gpu_memory(stats.peak_gpu_memory_bytes),
             )
             if not early_checked and len(session_records) >= config.sanity.early_check_examples:
                 early_checked = True

@@ -15,6 +15,7 @@ model:
   revision: null
   dtype: float16
   load_in_4bit: false
+  device_map: single_gpu  # whole model on GPU 0; "auto" only if it does not fit on one GPU
 
 generation:
   batch_size: 16

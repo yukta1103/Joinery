@@ -10,7 +10,27 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from joinery.config import ModelConfig
 from joinery.prompts import Message
+
+DeviceMap = str | dict[str, int]
+
+
+def resolve_device_map(config: ModelConfig) -> DeviceMap:
+    """The ``device_map`` for ``from_pretrained``.
+
+    ``single_gpu`` maps the whole model (the ``""`` module) to GPU 0; ``auto`` defers to accelerate.
+    """
+    return {"": 0} if config.device_map == "single_gpu" else "auto"
+
+
+def placement_devices(hf_device_map: dict[str, int | str]) -> list[str]:
+    """Distinct devices in a loaded model's ``hf_device_map``, e.g. ``["cuda:0"]``.
+
+    Integer entries are GPU indices; strings such as ``"cpu"`` or ``"disk"`` are kept as they are.
+    """
+    devices = {f"cuda:{d}" if isinstance(d, int) else str(d) for d in hf_device_map.values()}
+    return sorted(devices)
 
 
 @dataclass(frozen=True)
@@ -45,6 +65,11 @@ class Generator(Protocol):
         """JSON-serializable description of the model and decoding settings, for the run record."""
         ...
 
-    def peak_memory_bytes(self) -> int | None:
-        """Peak accelerator memory allocated so far (summed over devices), or None without one."""
+    def model_devices(self) -> list[str]:
+        """Devices the model's weights were actually placed on, e.g. ``["cuda:0"]``."""
+        ...
+
+    def peak_memory_per_gpu(self) -> dict[str, int]:
+        """Peak memory allocated so far on each visible GPU, keyed ``"cuda:<i>"`` (empty without
+        a GPU). Includes GPUs that hold no weights, so an unused card shows up as near zero."""
         ...
