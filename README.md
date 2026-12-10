@@ -121,8 +121,7 @@ For the dev split this check passes with 1,034 examples over 20 databases: 248 e
 `wta_1` players, where 15,834 of the 20,662 rows tie on `birth_date`; see "Ties under `ORDER BY`"
 below.
 
-**Kaggle:** upload `spider_data.zip` once as a private Kaggle dataset (Kaggle extracts it) and
-attach it to the notebook. Its path looks like `/kaggle/input/<dataset-slug>/spider_data`.
+**Kaggle:** see "Running on Kaggle" below. The notebook finds the Spider folder by itself.
 
 ## Running a baseline
 
@@ -136,9 +135,39 @@ python scripts/run_eval.py --config configs/eval_qwen15b_instruct.yaml \
 python scripts/run_eval.py --config configs/eval_qwen15b_instruct.yaml
 ```
 
-On Kaggle, open `notebooks/eval_baseline.ipynb`, set `CONFIG` and `SPIDER_DIR`, and run all cells.
-The notebook clones this repo, installs it without touching Kaggle's torch, and calls
-`scripts/run_eval.py`.
+`run_eval.py` prints the environment (GPU, library versions) and the effective config first. At
+the end it prints a summary: accuracy, error types, timing, peak GPU memory, an output sanity
+check and three sample predictions (raw output, extracted SQL, outcome).
+
+### Running on Kaggle
+
+1. **Upload the data once.** On Kaggle choose *Datasets → New Dataset*, upload
+   `spider_data.zip` (from `scripts/download_spider.py --keep-zip`, or the manual download) and
+   keep it **private**. Kaggle extracts it under `/kaggle/input/<dataset-slug>/`.
+2. **Create the notebook.** Import `notebooks/eval_baseline.ipynb` from this repo (*File →
+   Import Notebook*, or upload it).
+3. **Settings** (right-hand panel): *Accelerator* = **GPU T4 x2**, *Internet* = **on**. Kaggle may
+   ask for phone verification before it allows internet.
+4. **Add the data.** *Add Input* → *Your Datasets* → the Spider dataset. You don't need a path:
+   the notebook searches `/kaggle/input` for the folder holding `tables.json` and `database/`. It
+   stops with a clear error if it finds none or more than one.
+5. **Edit the settings cell.**
+   - `GIT_REF`: a commit SHA for a reproducible run, or `main`.
+   - `CONFIG`: e.g. `eval_qwen15b_instruct`.
+   - `EXTRA_OVERRIDES`: `["data.limit=20", "run_name=smoke_qwen15b_instruct"]` for the smoke
+     run, `[]` for the full dev set.
+6. **Run all.** The cells run in this order and stop at the first failure:
+   1. Print the GPU type.
+   2. Clone and check out `GIT_REF`.
+   3. Install `sqlglot` and the package, keeping Kaggle's torch and transformers.
+   4. Print library versions.
+   5. Locate Spider and run `check_data.py` on it.
+   6. Run `run_eval.py`, which prints the effective config and the end-of-run summary.
+7. **Keep the outputs.** Download `results/<run_name>/` from the output panel (`/kaggle/working`).
+   Then copy `metrics.json`, `run_stats.json`, `generation_settings.json` and `config.yaml` into
+   the repo's `results/<run_name>/`. For long runs, *Save Version → Save & Run All* runs the
+   notebook in the background and keeps `/kaggle/working` as the version's output, which is also
+   what `RESUME_FROM` reads after a timeout.
 
 **Resuming.** Predictions are appended and flushed after every batch. Rerunning the same command
 skips examples that are already done. `/kaggle/working` does not survive between sessions, so to
@@ -163,7 +192,13 @@ execution accuracy, overall and per difficulty.
 | `config.yaml` | Resolved config |
 | `generation_settings.json` | Model, commit hash, model-default and effective decoding config, library versions, GPU |
 | `predictions.jsonl` | One record per example (fields below) |
-| `metrics.json` | Overall and per-difficulty accuracy (default and strict), error-type counts, `complete` flag |
+| `metrics.json` | Overall and per-difficulty accuracy (default and strict), error-type counts, output `sanity` report, `complete` flag |
+| `run_stats.json` | Per-session and total timing (model load, generation, scoring, wall), generated tokens/s, s/example, peak GPU memory, environment, code commit |
+
+**What gets committed.** `.gitignore` ignores everything under `results/` except `config.yaml`,
+`metrics.json`, `generation_settings.json`, `run_stats.json` and `results/data_check_*.json`. Large
+files such as `predictions.jsonl` therefore never get committed. Git can't ignore files by size, so
+this is an allowlist.
 
 Each record contains: `example_id, db_id, difficulty, question, gold_sql, prompt, prompt_tokens,
 output, output_tokens, truncated, extracted_sql, extraction_status, parses, exec_error_type,
