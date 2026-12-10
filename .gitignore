@@ -12,8 +12,15 @@ data/
 *.zip
 *.zip.part
 
-# Run outputs: keep configs and metrics, ignore bulky predictions
-results/**/predictions*.jsonl
+# Run outputs: allowlist. Everything under results/ is ignored except small summary files.
+# (gitignore cannot filter by size, so large outputs such as predictions*.jsonl stay out by default.)
+results/**
+!results/**/
+!results/**/config.yaml
+!results/**/metrics.json
+!results/**/generation_settings.json
+!results/**/run_stats.json
+!results/data_check_*.json
 wandb/
 
 # Notebooks
