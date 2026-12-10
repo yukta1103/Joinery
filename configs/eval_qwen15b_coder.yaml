@@ -39,6 +39,12 @@ reward:
   execute_reward: 0.3
   match_reward: 1.0
 
+sanity:
+  max_empty_fraction: 0.05
+  max_repetitive_fraction: 0.05
+  max_no_block_fraction: 0.3
+  early_check_examples: 32
+
 wandb:
   mode: disabled
   project: joinery

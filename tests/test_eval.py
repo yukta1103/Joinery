@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,8 @@ from joinery.config import EvalConfig, build_dataclass
 from joinery.eval import CONFIG_FILE, METRICS_FILE, PREDICTIONS_FILE, read_records, rescore, run_eval
 from joinery.generation import Generation
 from joinery.metrics import format_headline
+from joinery.report import format_run_summary, pick_samples
+from joinery.runstats import RUN_STATS_FILE, load_run_stats
 from joinery.prompts import Message
 
 # Canned outputs keyed by question: correct, wrong result, schema error, no block, truncated,
@@ -30,11 +33,16 @@ OUTPUTS = {
 TRUNCATED = {MINI_DEV[4][0]}
 
 
-class FakeGenerator:
-    """Answers from ``OUTPUTS``. Can be told to crash after a number of generate calls."""
+FAKE_PEAK_BYTES = 3 * 2**30
 
-    def __init__(self, crash_after: int | None = None) -> None:
+
+class FakeGenerator:
+    """Answers from ``OUTPUTS``. Can be told to crash after a number of generate calls, or to
+    answer everything with ``garbage`` (imitating fp16 overflow output)."""
+
+    def __init__(self, crash_after: int | None = None, garbage: str | None = None) -> None:
         self.crash_after = crash_after
+        self.garbage = garbage
         self.generated: list[str] = []
         self.calls = 0
 
@@ -52,12 +60,15 @@ class FakeGenerator:
         for prompt in prompts:
             question = prompt.rsplit("Question: ", 1)[1]
             self.generated.append(question)
-            text = OUTPUTS[question]
+            text = self.garbage if self.garbage is not None else OUTPUTS[question]
             results.append(Generation(text, len(text.split()), truncated=question in TRUNCATED))
         return results
 
     def describe(self) -> dict[str, Any]:
         return {"model": "fake"}
+
+    def peak_memory_bytes(self) -> int | None:
+        return FAKE_PEAK_BYTES
 
 
 def make_config(spider_dir: Path, output_dir: Path, **overrides: Any) -> EvalConfig:
@@ -264,3 +275,115 @@ def test_gold_over_max_rows_is_excluded_not_scored(spider_dir: Path, tmp_path: P
         assert record["exclusion_reason"].startswith("gold too_many_rows")
         assert MINI_DEV[index][0] not in generator.generated
     assert metrics["n_excluded"] == 3  # the two over-limit golds plus the broken one
+
+
+def test_run_stats_recorded(spider_dir: Path, tmp_path: Path) -> None:
+    cfg = make_config(spider_dir, tmp_path / "results")
+    run_eval(cfg, FakeGenerator)
+    stats = load_run_stats(cfg.run_dir() / RUN_STATS_FILE)
+    assert stats is not None and len(stats["sessions"]) == 1
+    session = stats["sessions"][0]
+    expected_tokens = sum(len(text.split()) for text in OUTPUTS.values())
+    assert session["n_generated"] == len(OUTPUTS)
+    assert session["n_batches"] == 3  # 6 generated examples, batch size 2
+    assert session["output_tokens"] == expected_tokens
+    assert session["peak_gpu_memory_bytes"] == FAKE_PEAK_BYTES
+    assert session["generation_s"] >= 0 and session["wall_s"] >= session["generation_s"]
+    assert session["wall_s"] >= session["model_load_s"] + session["scoring_s"]
+    if session["generation_s"] > 0:
+        assert session["tokens_per_s"] == pytest.approx(expected_tokens / session["generation_s"])
+    assert session["wall_s_per_example"] == pytest.approx(session["wall_s"] / len(OUTPUTS))
+    assert session["environment"]["sqlglot"] is not None
+    assert "code_commit" in session and session["started_at"]
+    assert stats["totals"]["n_sessions"] == 1 and stats["totals"]["n_generated"] == len(OUTPUTS)
+
+
+def test_run_stats_not_in_metrics(spider_dir: Path, tmp_path: Path) -> None:
+    metrics = run_eval(make_config(spider_dir, tmp_path / "results"), FakeGenerator)
+    assert not {"generation_s", "tokens_per_s", "peak_gpu_memory_bytes"} & set(metrics)
+
+
+def test_run_stats_survive_crash_and_accumulate_on_resume(spider_dir: Path, tmp_path: Path) -> None:
+    cfg = make_config(spider_dir, tmp_path / "results")
+    with pytest.raises(RuntimeError, match="simulated"):
+        run_eval(cfg, lambda: FakeGenerator(crash_after=1))
+    crashed = load_run_stats(cfg.run_dir() / RUN_STATS_FILE)
+    assert crashed is not None and crashed["sessions"][0]["n_generated"] == 2  # first batch saved
+
+    run_eval(cfg, FakeGenerator)
+    resumed = load_run_stats(cfg.run_dir() / RUN_STATS_FILE)
+    assert resumed is not None and [s["n_generated"] for s in resumed["sessions"]] == [2, len(OUTPUTS) - 2]
+    assert resumed["totals"]["n_generated"] == len(OUTPUTS)
+    assert resumed["totals"]["n_sessions"] == 2
+
+
+def test_finished_run_adds_no_session(spider_dir: Path, tmp_path: Path) -> None:
+    cfg = make_config(spider_dir, tmp_path / "results")
+    run_eval(cfg, FakeGenerator)
+    run_eval(cfg, FakeGenerator)
+    stats = load_run_stats(cfg.run_dir() / RUN_STATS_FILE)
+    assert stats is not None and len(stats["sessions"]) == 1
+
+
+def test_healthy_run_sanity_ok(spider_dir: Path, tmp_path: Path) -> None:
+    metrics = run_eval(make_config(spider_dir, tmp_path / "results"), FakeGenerator)
+    sanity = metrics["sanity"]
+    assert sanity["n_checked"] == len(OUTPUTS) and sanity["n_empty"] == sanity["n_repetitive"] == 0
+    assert sanity["n_no_block"] == 1
+    assert not sanity["degenerate"]
+
+
+def test_degenerate_run_flagged_early_and_in_metrics(
+    spider_dir: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg = make_config(
+        spider_dir,
+        tmp_path / "results",
+        sanity={"max_empty_fraction": 0.05, "max_repetitive_fraction": 0.05,
+                "max_no_block_fraction": 0.3, "early_check_examples": 2},
+    )
+    with caplog.at_level(logging.WARNING, logger="joinery.eval"):
+        metrics = run_eval(cfg, lambda: FakeGenerator(garbage="!" * 400))
+    assert sum("DEGENERATE OUTPUTS after 2 generations" in r.message for r in caplog.records) == 1
+    sanity = metrics["sanity"]
+    assert sanity["degenerate"] and sanity["n_repetitive"] == len(OUTPUTS)
+    # The check is diagnostic: scores are what the garbage earns, nothing more or less.
+    assert metrics["n_correct"] == 0 and metrics["error_types"] == {"no_block": len(OUTPUTS)}
+
+
+def test_run_summary_has_all_sections(spider_dir: Path, tmp_path: Path) -> None:
+    cfg = make_config(spider_dir, tmp_path / "results")
+    metrics = run_eval(cfg, FakeGenerator)
+    records = read_records(cfg.run_dir() / PREDICTIONS_FILE)
+    summary = format_run_summary(metrics, load_run_stats(cfg.run_dir() / RUN_STATS_FILE), records)
+    for heading in ("=== accuracy ===", "=== error types ===", "=== timing and memory ===",
+                    "=== output sanity ===", "=== 3 sample predictions ==="):
+        assert heading in summary
+    assert "peak GPU memory: 3.00 GB" in summary
+    assert "tokens/s" in summary and "s/example" in summary
+    assert summary.count("--- dev_") == 3
+    assert " CORRECT" in summary and "WRONG (" in summary
+    assert "raw output:" in summary and "extracted SQL (" in summary
+    assert "WARNING" not in summary
+
+
+def test_run_summary_shows_degenerate_warning(spider_dir: Path, tmp_path: Path) -> None:
+    cfg = make_config(spider_dir, tmp_path / "results")
+    metrics = run_eval(cfg, lambda: FakeGenerator(garbage=""))
+    records = read_records(cfg.run_dir() / PREDICTIONS_FILE)
+    summary = format_run_summary(metrics, None, records)
+    assert "WARNING: DEGENERATE OUTPUTS" in summary
+    assert "=== timing and memory ===" not in summary
+    assert "<empty>" in summary
+
+
+def test_pick_samples_prefers_correct_and_incorrect() -> None:
+    def rec(i: int, correct: bool) -> dict[str, Any]:
+        return {"example_id": f"dev_{i:05d}", "correct": correct, "excluded": False}
+
+    only_wrong = [rec(i, False) for i in range(5)]
+    assert [r["example_id"] for r in pick_samples(only_wrong)] == ["dev_00000", "dev_00001", "dev_00002"]
+    mixed = [rec(0, False), rec(1, False), rec(2, True), rec(3, True), {**rec(4, True), "excluded": True}]
+    picked = pick_samples(mixed)
+    assert [r["correct"] for r in picked] == [True, False, False]
+    assert pick_samples([]) == []

@@ -104,6 +104,12 @@ class HFGenerator:
             results.append(Generation(text=text, num_tokens=len(kept), truncated=stop is None))
         return results
 
+    def peak_memory_bytes(self) -> int | None:
+        """``torch.cuda.max_memory_allocated`` summed over GPUs (device_map may use both T4s)."""
+        if not torch.cuda.is_available():
+            return None
+        return sum(torch.cuda.max_memory_allocated(i) for i in range(torch.cuda.device_count()))
+
     def describe(self) -> dict[str, Any]:
         return {
             "model": self._model_config.name_or_path,

@@ -44,3 +44,7 @@ class Generator(Protocol):
     def describe(self) -> dict[str, Any]:
         """JSON-serializable description of the model and decoding settings, for the run record."""
         ...
+
+    def peak_memory_bytes(self) -> int | None:
+        """Peak accelerator memory allocated so far (summed over devices), or None without one."""
+        ...

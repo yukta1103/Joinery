@@ -141,6 +141,28 @@ class RewardConfig:
 
 
 @dataclass(frozen=True)
+class SanityConfig:
+    """Thresholds for flagging degenerate generations (fp16 can produce garbage without crashing).
+
+    A run is flagged when the fraction of scored outputs that are empty, mostly repeated, or have
+    no SQL block exceeds the matching threshold. ``early_check_examples`` is how many generations
+    a session waits for before logging an early warning. The check never changes any score.
+    """
+
+    max_empty_fraction: float = 0.05
+    max_repetitive_fraction: float = 0.05
+    max_no_block_fraction: float = 0.3
+    early_check_examples: int = 32
+
+    def __post_init__(self) -> None:
+        fractions = (self.max_empty_fraction, self.max_repetitive_fraction, self.max_no_block_fraction)
+        if not all(0.0 <= f <= 1.0 for f in fractions):
+            raise ValueError("sanity fractions must be between 0 and 1")
+        if self.early_check_examples <= 0:
+            raise ValueError("sanity.early_check_examples must be positive")
+
+
+@dataclass(frozen=True)
 class WandbConfig:
     """Weights & Biases logging. ``mode`` is online, offline or disabled."""
 
@@ -167,6 +189,7 @@ class EvalConfig:
     execution: ExecutionConfig
     comparison: ComparisonConfig
     reward: RewardConfig
+    sanity: SanityConfig = field(default_factory=SanityConfig)
     wandb: WandbConfig = field(default_factory=WandbConfig)
 
     def run_dir(self) -> Path:

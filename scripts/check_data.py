@@ -5,6 +5,7 @@ Exits non-zero if any gold query returns more than execution.max_rows rows.
 Example:
     python scripts/check_data.py --config configs/eval_qwen15b_instruct.yaml
     python scripts/check_data.py --config configs/eval_qwen15b_instruct.yaml --set data.split=train
+    python scripts/check_data.py --config configs/eval_qwen15b_instruct.yaml --find-spider-in /kaggle/input
 """
 
 from __future__ import annotations
@@ -16,16 +17,23 @@ from pathlib import Path
 
 from joinery.config import load_eval_config
 from joinery.data import audit_gold, load_examples, require_databases
+from joinery.kaggle import find_spider_root
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True, help="eval YAML config (only data/execution are used)")
     parser.add_argument("--set", dest="overrides", action="append", default=[], help="override, e.g. data.split=train")
+    parser.add_argument("--find-spider-in", help="search this folder for the Spider root and use it as data.spider_dir")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-    config = load_eval_config(args.config, args.overrides)
+    overrides = list(args.overrides)
+    if args.find_spider_in:
+        root = find_spider_root(args.find_spider_in)
+        print(f"Spider root found: {root}")
+        overrides.append(f"data.spider_dir={root}")
+    config = load_eval_config(args.config, overrides)
     examples = load_examples(config.data)
     database_dir = config.data.resolved_database_dir()
     require_databases(examples, database_dir)

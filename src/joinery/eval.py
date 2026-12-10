@@ -6,7 +6,10 @@ Outputs in ``<output_dir>/<run_name>/``:
   settings.
 * ``predictions.jsonl``: one record per example, appended and flushed after every batch.
 * ``generation_settings.json``: model, versions and decoding settings, as reported by the generator.
-* ``metrics.json``: the summary, with ``complete: false`` until every example has a record.
+* ``metrics.json``: the summary, with ``complete: false`` until every example has a record. It
+  includes an output ``sanity`` report that flags degenerate (empty or looping) generations.
+* ``run_stats.json``: per-session timing, tokens/s, peak GPU memory, environment and code commit
+  (see :mod:`joinery.runstats`). It is kept apart because it is not reproducible.
 
 Resuming: rerun the same command. Records already in ``predictions.jsonl`` are kept and skipped. A
 partial last line (the session died mid-write) is dropped. Pending examples are batched longest
@@ -21,6 +24,7 @@ import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +36,9 @@ from joinery.generation import Generation, Generator
 from joinery.metrics import summarize
 from joinery.prompts import build_messages
 from joinery.rewards import tiered_reward
+from joinery.runinfo import environment_report, git_commit
+from joinery.runstats import RUN_STATS_FILE, SessionStats, load_sessions, write_run_stats
+from joinery.sanity import check_outputs
 from joinery.scoring import Score, execute_gold, score_completion
 
 logger = logging.getLogger(__name__)
@@ -40,6 +47,7 @@ PREDICTIONS_FILE = "predictions.jsonl"
 METRICS_FILE = "metrics.json"
 CONFIG_FILE = "config.yaml"
 GENERATION_SETTINGS_FILE = "generation_settings.json"
+_REPO_DIR = Path(__file__).resolve().parents[2]
 
 # Config keys that may differ between a run and its resumption (machine-specific paths, tracking).
 _RESUME_IGNORED_KEYS = (("output_dir",), ("data", "spider_dir"), ("data", "database_dir"), ("wandb",))
@@ -230,6 +238,7 @@ def finalize(run_dir: Path, examples: Sequence[SpiderExample], config: EvalConfi
         "complete": found == expected,
     }
     metrics.update(summarize(records, config.prompt.warn_prompt_tokens))
+    metrics["sanity"] = check_outputs(records, config.sanity)
     with open(run_dir / METRICS_FILE, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
     return metrics
@@ -262,7 +271,20 @@ def run_eval(config: EvalConfig, make_generator: Callable[[], Generator]) -> dic
     pending = [ex for ex in examples if ex.example_id not in done]
     logger.info("%d/%d examples already done, %d pending", len(done), len(examples), len(pending))
 
+    session_start = time.perf_counter()
+    stats = SessionStats(
+        started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        code_commit=git_commit(_REPO_DIR),
+    )
+    stats_path = run_dir / RUN_STATS_FILE
+    previous_sessions = load_sessions(stats_path)
     generator: Generator | None = None
+
+    def save_stats() -> None:
+        stats.wall_s = time.perf_counter() - session_start
+        stats.peak_gpu_memory_bytes = generator.peak_memory_bytes() if generator else None
+        write_run_stats(stats_path, [*previous_sessions, stats.to_dict()])
+
     jobs: list[_Job] = []
     with open(predictions_path, "a", encoding="utf-8") as out:
         for ex in pending:
@@ -272,37 +294,63 @@ def run_eval(config: EvalConfig, make_generator: Callable[[], Generator]) -> dic
                 out.write(json.dumps(_excluded_record(ex, reason), ensure_ascii=False) + "\n")
                 continue
             if generator is None:
+                tick = time.perf_counter()
                 generator = make_generator()
+                stats.model_load_s = time.perf_counter() - tick
+                stats.environment = environment_report()
                 with open(run_dir / GENERATION_SETTINGS_FILE, "w", encoding="utf-8") as f:
                     json.dump(generator.describe(), f, indent=2, default=str)
+            tick = time.perf_counter()
             messages = build_messages(database_path(database_dir, ex.db_id), ex.question, config.prompt)
             prompt = generator.render_prompt(messages)
             jobs.append(_Job(ex, prompt, generator.count_tokens(prompt)))
+            stats.prompt_build_s += time.perf_counter() - tick
         out.flush()
 
         jobs.sort(key=lambda job: (-job.prompt_tokens, job.example.example_id))
         batch_size = config.generation.batch_size
-        start = time.perf_counter()
+        session_records: list[dict[str, Any]] = []
+        early_checked = False
         for offset in range(0, len(jobs), batch_size):
             assert generator is not None
             batch = jobs[offset : offset + batch_size]
+            tick = time.perf_counter()
             generations = generator.generate([job.prompt for job in batch])
+            stats.generation_s += time.perf_counter() - tick
             if len(generations) != len(batch):
                 raise RuntimeError("generator returned a different number of outputs than prompts")
+            tick = time.perf_counter()
             for job, generation in zip(batch, generations):
                 db_path = database_path(database_dir, job.example.db_id)
                 record = _generated_record(job, generation, db_path, config)
                 out.write(json.dumps(record, ensure_ascii=False) + "\n")
+                session_records.append(record)
             out.flush()
-            finished = offset + len(batch)
-            elapsed = time.perf_counter() - start
+            stats.scoring_s += time.perf_counter() - tick
+            stats.n_batches += 1
+            stats.n_generated += len(batch)
+            stats.output_tokens += sum(g.num_tokens for g in generations)
+            save_stats()
             logger.info(
-                "generated %d/%d (%.1fs elapsed, %.2f examples/s)",
-                finished,
+                "generated %d/%d (%.1fs generating, %.1f tokens/s, peak GPU %s)",
+                stats.n_generated,
                 len(jobs),
-                elapsed,
-                finished / elapsed if elapsed > 0 else float("nan"),
+                stats.generation_s,
+                stats.output_tokens / stats.generation_s if stats.generation_s > 0 else float("nan"),
+                "n/a" if stats.peak_gpu_memory_bytes is None else f"{stats.peak_gpu_memory_bytes / 2**30:.2f} GB",
             )
+            if not early_checked and len(session_records) >= config.sanity.early_check_examples:
+                early_checked = True
+                early = check_outputs(session_records, config.sanity)
+                if early["degenerate"]:
+                    logger.warning(
+                        "DEGENERATE OUTPUTS after %d generations: %s. Consider stopping and checking "
+                        "fp16 numerics.",
+                        len(session_records),
+                        "; ".join(early["flags"]),
+                    )
+        if generator is not None:
+            save_stats()
 
     metrics = finalize(run_dir, examples, config)
     if metrics["complete"] and config.wandb.mode != "disabled":
